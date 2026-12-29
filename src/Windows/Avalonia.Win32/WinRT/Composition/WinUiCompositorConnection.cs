@@ -16,8 +16,7 @@ namespace Avalonia.Win32.WinRT.Composition;
 internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFactory
 {
     private readonly WinUiCompositionShared _shared;
-    private readonly AutoResetEvent _wakeEvent = new(false);
-    private volatile bool _stopped = true;
+    private volatile IntPtr _hwnd;
     private volatile Action<TimeSpan>? _tick;
 
     public bool RunsInBackground => true;
@@ -27,19 +26,14 @@ internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFa
         get => _tick;
         set
         {
+            _tick = value;
             if (value != null)
-            {
-                _tick = value;
-                _stopped = false;
-                _wakeEvent.Set();
-            }
-            else
-            {
-                _stopped = true;
-                _tick = null;
-            }
+                WakeUp();
         }
     }
+
+    private void WakeUp() =>
+        UnmanagedMethods.PostMessage(_hwnd, (uint)UnmanagedMethods.WindowsMessage.WM_USER, IntPtr.Zero, IntPtr.Zero);
 
     public WinUiCompositorConnection()
     {
@@ -106,7 +100,6 @@ internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFa
         private readonly Stopwatch _st = Stopwatch.StartNew();
         private TimeSpan? _commitDueAt;
         private IAsyncAction? _currentCommit;
-        private bool _commitCompleted;
 
         public RunLoopHandler(WinUiCompositorConnection parent)
         {
@@ -129,30 +122,17 @@ internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFa
 
             _currentCommit?.Dispose();
             _currentCommit = null;
-            _parent._tick?.Invoke(_st.Elapsed);
-            // Always schedule a commit so the current frame's work reaches DWM.
-            ScheduleNextCommit();
-            _commitCompleted = true;
-        }
-
-        // This method should be called outside the shared lock, as it might wait for a long time.
-        public void OnAfterMessageWithoutLock()
-        {
-            Debug.Assert(!Monitor.IsEntered(_parent._shared.SyncRoot), "Lock should NOT be held");
-
-            if (!_commitCompleted)
+            // Stop committing when idle, but never block the thread:
+            // the compositor needs its messages to recover from a DWM restart.
+            if (_parent._tick is not { } tick)
                 return;
 
-            _commitCompleted = false;
-
-            if (_parent._stopped)
-            {
-                _parent._wakeEvent.WaitOne();
-                // Reset the expected commit callback time since we've paused
-                // the render loop due to app being idle
-                _commitDueAt = _st.Elapsed + TimeSpan.FromSeconds(1);
-            }
+            tick(_st.Elapsed);
+            // Always schedule a commit so the current frame's work reaches DWM.
+            ScheduleNextCommit();
         }
+
+        public bool IsIdle => _currentCommit == null;
 
         private void ScheduleNextCommit()
         {
@@ -195,7 +175,10 @@ internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFa
         public void Start()
         {
             lock (_parent._shared.SyncRoot)
-                ScheduleNextCommit();
+            {
+                if (IsIdle)
+                    OnCommitCompleted();
+            }
         }
     }
 
@@ -206,7 +189,6 @@ internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFa
             cts.Cancel();
 
         var handler = new RunLoopHandler(this);
-        handler.Start();
 
         const int watchDogIntervalInMs = 1000;
 
@@ -215,11 +197,18 @@ internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFa
             if (msg == (uint)UnmanagedMethods.WindowsMessage.WM_TIMER)
             {
                 handler.WatchDog();
+                if (handler.IsIdle)
+                    UnmanagedMethods.KillTimer(hwnd, IntPtr.Zero);
+            }
+            else if (msg == (uint)UnmanagedMethods.WindowsMessage.WM_USER)
+            {
+                handler.Start();
                 UnmanagedMethods.SetTimer(hwnd, IntPtr.Zero, watchDogIntervalInMs, null);
             }
             return UnmanagedMethods.DefWindowProc(hwnd, msg, w, l);
         });
-        UnmanagedMethods.SetTimer(dw.Handle, IntPtr.Zero, watchDogIntervalInMs, null);
+        _hwnd = dw.Handle;
+        WakeUp();
 
         // Warning: the completion callback (RunLoopHandler.Invoke) from ICompositor5.RequestCommitAsync()
         // is called in DispatchMessage() on Windows 10, but in GetMessage() on Windows 11!
@@ -230,7 +219,6 @@ internal class WinUiCompositorConnection : IRenderTimer, Win32.IWindowsSurfaceFa
                && (result = UnmanagedMethods.GetMessage(out var msg, IntPtr.Zero, 0, 0)) > 0)
         {
             UnmanagedMethods.DispatchMessage(ref msg);
-            handler.OnAfterMessageWithoutLock();
         }
 
         if (result < 0)
