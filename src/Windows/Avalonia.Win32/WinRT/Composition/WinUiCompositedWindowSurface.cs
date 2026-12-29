@@ -160,6 +160,7 @@ namespace Avalonia.Win32.WinRT.Composition
                     _drawingSurface?.Dispose();
 
                     CreateSurface(in sceneInfo);
+                    _window.SetSurface(_surface);
                 }
 
                 var size = sceneInfo.Size;
@@ -168,7 +169,6 @@ namespace Avalonia.Win32.WinRT.Composition
                 _window.ApplyEffects(sceneInfo.TransparencyLevel,
                     (sceneInfo.PlatformSpecificSceneInfo as Win32TopLevelSceneInfo)?.ThemeVariant ??
                     PlatformThemeVariant.Light);
-                _window.SetSurface(_surface);
                 
                 void* pTexture;
                 UnmanagedMethods.POINT off;

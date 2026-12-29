@@ -22,7 +22,7 @@ internal class WinUiCompositedWindow : ISwapchainVisualHost, IDisposable
     private readonly IVisual _visual;
     private PixelSize _size;
     private BlurEffect? _appliedBlurEffect;
-    private readonly ICompositionSurfaceBrush _surfaceBrush;
+    private readonly ISpriteVisual _spriteVisual;
     private readonly ICompositionTarget _target;
     private ICompositionSurface? _swapchainSurface;
 
@@ -36,7 +36,7 @@ internal class WinUiCompositedWindow : ISwapchainVisualHost, IDisposable
             _micaLight?.Dispose();
             _micaDark?.Dispose();
             _visual.Dispose();
-            _surfaceBrush.Dispose();
+            _spriteVisual.Dispose();
             _target.Dispose();
         }
     }
@@ -75,17 +75,19 @@ internal class WinUiCompositedWindow : ISwapchainVisualHost, IDisposable
             WinUiCompositionUtils.ClipVisual(shared.Compositor, backdropCornerRadius, _blur, _micaLight, _micaDark);
 
         containerChildren.InsertAtTop(_blur);
-        using var spriteVisual = shared.Compositor.CreateSpriteVisual();
-        _visual = spriteVisual.QueryInterface<IVisual>();
+        _spriteVisual = shared.Compositor.CreateSpriteVisual();
+        _visual = _spriteVisual.QueryInterface<IVisual>();
         containerChildren.InsertAtTop(_visual);
-
-        _surfaceBrush = shared.Compositor.CreateSurfaceBrush();
-        using var compositionBrush = _surfaceBrush.QueryInterface<ICompositionBrush>();
-        spriteVisual.SetBrush(compositionBrush);
         _target.SetRoot(containerVisual);
     }
 
-    public void SetSurface(ICompositionSurface surface) => _surfaceBrush.SetSurface(surface);
+    public void SetSurface(ICompositionSurface surface)
+    {
+        // Don't reuse the brush: it can keep showing the surface of a lost device
+        using var surfaceBrush = _shared.Compositor.CreateSurfaceBrushWithSurface(surface);
+        using var compositionBrush = surfaceBrush.QueryInterface<ICompositionBrush>();
+        _spriteVisual.SetBrush(compositionBrush);
+    }
 
     public void SetSwapchainContent(IUnknown swapchain)
     {
@@ -93,7 +95,7 @@ internal class WinUiCompositedWindow : ISwapchainVisualHost, IDisposable
 
         using var interop = _shared.Compositor.QueryInterface<ICompositorInterop>();
         var surface = interop.CreateCompositionSurfaceForSwapChain(swapchain);
-        _surfaceBrush.SetSurface(surface);
+        SetSurface(surface);
         _swapchainSurface?.Dispose();
         _swapchainSurface = surface;
     }
